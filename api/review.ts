@@ -3,11 +3,11 @@ import {
   mergeAndVerifyResults,
   runRuleChecks,
   type RawGeminiExtraction,
-} from '../src/lib/rules'
+} from '../src/lib/rules.js'
 
 // Current free-tier Gemini Flash model from official ai.google.dev docs
 const GEMINI_MODEL = 'gemini-3-flash-preview'
-const GEMINI_TIMEOUT_MS = 30000
+const GEMINI_TIMEOUT_MS = 25000
 const MAX_MESSAGE_LENGTH = 8000
 
 type RequestWithBody = IncomingMessage & { body?: unknown }
@@ -46,8 +46,9 @@ async function callGemini(message: string, apiKey: string): Promise<RawGeminiExt
     'Strict rules:',
     '1. Never invent features, pages, tools, budgets, or dates not written in the message.',
     '2. Every item in "confirmed" MUST include a "quote" copied verbatim (exact character-for-character substring) from the client message.',
-    '3. Put subjective terms, relative dates, or under-specified requests in "unclear" with an exact verbatim "quote" from the message.',
-    '4. Put absent project essentials (like page breakdown, budget, deadline, content owner, hosting, acceptance criteria, or integrations) in "missing".',
+    '3. Every item in "unclear" MUST also include a "quote" copied verbatim from the client message (subjective words, vague deadlines like "soon" or "till next week", or under-specified features).',
+    '4. Treat budget ranges like "15-20K" as a range in "confirmed".',
+    '5. Put absent project essentials (like page breakdown, budget, deadline, content owner, hosting, acceptance criteria, or integrations) in "missing".',
     '',
     'Client message:',
     message,
@@ -92,7 +93,7 @@ async function callGemini(message: string, apiKey: string): Promise<RawGeminiExt
                   quote: { type: 'STRING' },
                   note: { type: 'STRING' },
                 },
-                required: ['title', 'note'],
+                required: ['title', 'quote', 'note'],
               },
             },
             missing: {
@@ -120,10 +121,10 @@ async function callGemini(message: string, apiKey: string): Promise<RawGeminiExt
     )
 
     if (response.status === 401 || response.status === 403) {
-      throw new Error(`API key rejected (HTTP ${response.status}). Check GEMINI_API_KEY in .env.`)
+      throw new Error(`API key rejected (HTTP ${response.status}). Check GEMINI_API_KEY.`)
     }
     if (response.status === 429) {
-      throw new Error('Gemini free-tier rate limit reached (HTTP 429). Please wait a moment and try again.')
+      throw new Error('Gemini free-tier rate limit reached (HTTP 429). Try again shortly.')
     }
     throw new Error(`Gemini API returned HTTP ${response.status}.`)
   }
@@ -147,61 +148,65 @@ async function callGemini(message: string, apiKey: string): Promise<RawGeminiExt
 }
 
 export default async function handler(req: RequestWithBody, res: ServerResponse) {
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { error: 'Method not allowed. Use POST.' })
-    return
-  }
-
-  let message = ''
   try {
-    const body = await readJsonBody(req)
-    message = typeof body.message === 'string' ? body.message.trim() : ''
-  } catch {
-    sendJson(res, 400, { error: 'Invalid JSON request body.' })
-    return
-  }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Method not allowed. Use POST.' })
+      return
+    }
 
-  if (!message) {
-    sendJson(res, 400, { error: 'Please paste a client message before reviewing.' })
-    return
-  }
+    let message = ''
+    try {
+      const body = await readJsonBody(req)
+      message = typeof body.message === 'string' ? body.message.trim() : ''
+    } catch {
+      sendJson(res, 400, { error: 'Invalid JSON request body.' })
+      return
+    }
 
-  if (message.length > MAX_MESSAGE_LENGTH) {
-    sendJson(res, 400, {
-      error: `Message is too long (max ${MAX_MESSAGE_LENGTH} characters).`,
+    if (!message) {
+      sendJson(res, 400, { error: 'Please paste a client message before reviewing.' })
+      return
+    }
+
+    if (message.length > MAX_MESSAGE_LENGTH) {
+      sendJson(res, 400, {
+        error: `Message is too long (max ${MAX_MESSAGE_LENGTH} characters).`,
+      })
+      return
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY?.trim()
+    if (!apiKey || apiKey === 'your_gemini_api_key_here') {
+      console.error(
+        `[api/review] Missing GEMINI_API_KEY in process.env; model="${GEMINI_MODEL}" could not run.`,
+      )
+      sendJson(res, 503, {
+        error: 'GEMINI_API_KEY is missing on the server.',
+      })
+      return
+    }
+
+    try {
+      const geminiExtraction = await callGemini(message, apiKey)
+      const verified = mergeAndVerifyResults(message, geminiExtraction)
+      sendJson(res, 200, verified)
+    } catch (error) {
+      const reason =
+        error instanceof Error ? `${error.name}: ${error.message}` : 'Unexpected Gemini error.'
+      console.error(`[api/review] Gemini failed: model="${GEMINI_MODEL}" error="${reason}"`, error)
+      sendJson(
+        res,
+        200,
+        runRuleChecks(
+          message,
+          `Gemini AI could not complete (${reason}). Showing rule-based results instead.`,
+        ),
+      )
+    }
+  } catch (unexpectedError) {
+    console.error('[api/review] Unhandled server error:', unexpectedError)
+    sendJson(res, 500, {
+      error: 'Unexpected server error while reviewing request.',
     })
-    return
-  }
-
-  const apiKey = process.env.GEMINI_API_KEY?.trim()
-  if (!apiKey || apiKey === 'your_gemini_api_key_here') {
-    console.warn(`[api/review] GEMINI_API_KEY is missing in .env; model="${GEMINI_MODEL}" skipped.`)
-    sendJson(
-      res,
-      200,
-      runRuleChecks(
-        message,
-        'GEMINI_API_KEY is missing in .env, so AI extraction could not run. Showing rule-based results below.',
-      ),
-    )
-    return
-  }
-
-  try {
-    const geminiExtraction = await callGemini(message, apiKey)
-    const verified = mergeAndVerifyResults(message, geminiExtraction)
-    sendJson(res, 200, verified)
-  } catch (error) {
-    const reason =
-      error instanceof Error ? `${error.name}: ${error.message}` : 'Unexpected error calling Gemini.'
-    console.error(`[api/review] Gemini failed: model="${GEMINI_MODEL}" error="${reason}"`, error)
-    sendJson(
-      res,
-      200,
-      runRuleChecks(
-        message,
-        `Gemini failed (${reason}) Showing rule-based results below.`,
-      ),
-    )
   }
 }

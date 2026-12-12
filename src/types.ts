@@ -15,3 +15,22 @@ export interface ReviewResult {
   usedGemini: boolean
   warning?: string
 }
+
+export interface DraftBrief {
+  projectGoal: string
+  confirmedScope: string
+  budget: string
+  timeline: string
+  openRisks: string
+}
+
+export interface ChecklistItem {
+  id: string
+  label: string
+  checked: boolean
+}
+
+export interface ClientQuestion {
+  id: string
+  text: string
+}
