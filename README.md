@@ -93,7 +93,7 @@ Get a free key from [Google AI Studio](https://aistudio.google.com/apikey). The 
 npm run dev
 ```
 
-Open the local address printed in the terminal (usually http://localhost:5173).
+Open the local address printed in the terminal (usually http://localhost:5173). This address works only on your own computer; to try the app without installing anything, use the live demo above.
 
 ## Deploy
 
